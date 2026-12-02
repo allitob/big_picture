@@ -440,7 +440,7 @@
 
   // Bump APP_VERSION and APP_UPDATED when shipping a change. The date is
   // refreshed from GitHub's last commit to index.html when reachable.
-  const APP_VERSION = '3.10';
+  const APP_VERSION = '3.11';
   const APP_UPDATED = '2026-12-02';
 
   const app = initializeApp(firebaseConfig);
@@ -2680,7 +2680,9 @@
     '- Organise by bet: one "### <bet name>" section per bet that had activity, then "### General" for notes with no bet. Skip bets with no activity.\n' +
     '- Under each, dated bullets ("- 14 Oct: …") of what happened, decisions and WHY, and the state at the end of the period.\n' +
     '- Keep concrete facts exactly: dates, part numbers, drawing numbers, supplier and people names, quantities, costs, lead times. Never invent or generalise them away.\n' +
-    '- Only use what the material says. No advice, no praise, no filler. Plain markdown, no preamble.';
+    '- Only use what the material says. No advice, no praise, no filler. Plain markdown, no preamble.\n' +
+    '- This is a COMPRESSION layer, not a transcript: merge related notes into one bullet, drop routine chatter, at most 2 levels of bullets. ' +
+    'Hard budget: about 1,200 words for a month, 1,500 for a quarter chapter. Prefer the facts listed above over narrative.';
 
   function buildPrompt(item) {
     const S = sums();
