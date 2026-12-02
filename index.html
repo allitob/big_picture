@@ -440,7 +440,7 @@
 
   // Bump APP_VERSION and APP_UPDATED when shipping a change. The date is
   // refreshed from GitHub's last commit to index.html when reachable.
-  const APP_VERSION = '3.9';
+  const APP_VERSION = '3.10';
   const APP_UPDATED = '2026-12-02';
 
   const app = initializeApp(firebaseConfig);
@@ -2757,6 +2757,7 @@
     }
     const text = (body.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
     if (!text) throw new Error('Empty response');
+    if (body.stop_reason === 'max_tokens') throw Object.assign(new Error('draft hit the length limit and was cut off'), { partial: text });
     return text;
   }
 
@@ -2815,16 +2816,17 @@
 
     const draft = async () => {
       regen.disabled = saveB.disabled = true;
-      status.textContent = 'Claude is drafting… (about 20–60 s)';
+      status.textContent = 'Claude is drafting… (can take a minute or two)';
       status.style.color = '';
       try {
         const pr = buildPrompt(item);
-        ta.value = await callClaude(SUM_MODEL, pr.system, pr.user, item.kind === 'header' ? 1500 : 6000);
+        ta.value = await callClaude(SUM_MODEL, pr.system, pr.user, item.kind === 'header' ? 3000 : 16000);
         usedModel = SUM_MODEL;
         status.textContent = 'Draft — read and edit, then Save';
       } catch (e) {
         console.error(e);
-        status.textContent = 'Failed: ' + e.message;
+        if (e.partial) { ta.value = e.partial; usedModel = SUM_MODEL; }
+        status.textContent = (e.partial ? 'Cut off: ' : 'Failed: ') + e.message;
         status.style.color = 'var(--warning-text)';
         status.style.whiteSpace = 'normal';
       } finally {
