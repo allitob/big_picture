@@ -425,7 +425,7 @@
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
   import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-  import { getFirestore, doc, getDoc, setDoc } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+  import { getFirestore, doc, getDoc, setDoc, runTransaction } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
   // ---- PASTE YOUR FIREBASE CONFIG HERE ----
   const firebaseConfig = {
@@ -440,8 +440,8 @@
 
   // Bump APP_VERSION and APP_UPDATED when shipping a change. The date is
   // refreshed from GitHub's last commit to index.html when reachable.
-  const APP_VERSION = '3.8';
-  const APP_UPDATED = '2026-11-14';
+  const APP_VERSION = '3.9';
+  const APP_UPDATED = '2026-12-02';
 
   const app = initializeApp(firebaseConfig);
   const auth = getAuth(app);
@@ -736,34 +736,154 @@
   // 'ok' = document loaded, 'empty' = no document under this sync ID yet,
   // 'failed' = couldn't read it. Saving is blocked unless the load succeeded, so a
   // failed or wrong-ID load can never overwrite real data with an empty page.
+  //
+  // Saves MERGE instead of overwriting. `base` is the server copy this tab last
+  // synced with. On save we read the server copy in a transaction and do a
+  // three-way merge per item (bets and notes by id, summaries per key): whatever
+  // this tab changed since `base` wins, everything else comes from the server.
+  // So a stale tab or second device can no longer wipe notes written elsewhere.
+  // Unsynced changes are also kept in localStorage until the server confirms them,
+  // so closing the tab mid-save or losing signal doesn't lose anything.
   let loadState = 'pending';
+  let base = null;            // last server copy this tab synced with (plain JSON)
+  let saving = null;          // promise of the save in flight
+  let saveAgain = false;
+  let dirty = false;          // local changes not yet confirmed by the server
+  const clone = o => JSON.parse(JSON.stringify(o === undefined ? null : o));
+  const same = (a, b) => JSON.stringify(a === undefined ? null : a) === JSON.stringify(b === undefined ? null : b);
+  const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+  const isIdList = v => Array.isArray(v) && v.length > 0 && v.every(x => isObj(x) && typeof x.id === 'string');
+
+  // Three-way merge. Local objects are returned as-is when local wins, so anything
+  // the UI holds a reference to (an open editor) stays attached to `data`.
+  function merge3(b, l, s) {
+    if (same(l, b)) return s === undefined ? l : (same(l, s) ? l : clone(s));   // untouched here: take server
+    if (same(s, b)) return l;                                                   // untouched on server: take local
+    if ((isIdList(l) || isIdList(s) || isIdList(b)) && [b, l, s].every(v => v === undefined || Array.isArray(v))) {
+      const by = a => new Map((a || []).map(x => [x.id, x]));
+      const B = by(b), L = by(l), S = by(s), out = [];
+      const ids = [...L.keys()];
+      for (const id of S.keys()) if (!L.has(id)) ids.push(id);
+      for (const id of ids) {
+        const lv = L.get(id), sv = S.get(id), bv = B.get(id);
+        const v = same(lv, bv) ? (sv === undefined ? undefined : (same(lv, sv) ? lv : clone(sv))) : lv;
+        if (v !== undefined) out.push(v);
+      }
+      return out;
+    }
+    if (isObj(l) && isObj(s)) {
+      const out = {}, bb = isObj(b) ? b : {};
+      new Set([...Object.keys(l), ...Object.keys(s)]).forEach(k => {
+        const v = merge3(bb[k], l[k], s[k]);
+        if (v !== undefined) out[k] = v;
+      });
+      return out;
+    }
+    return l;   // both changed the same scalar: this tab wins
+  }
+
+  const pendingKey = () => 'bp-pending-' + syncId;
+  function stashPending() {
+    try { localStorage.setItem(pendingKey(), JSON.stringify({ base, local: data, at: new Date().toISOString() })); }
+    catch (e) { console.warn('could not stash unsaved changes', e); }
+  }
+  function clearPending() { try { localStorage.removeItem(pendingKey()); } catch (e) {} }
+  function readPending() { try { return JSON.parse(localStorage.getItem(pendingKey()) || 'null'); } catch (e) { return null; } }
+
+  function normalize(d) { d = d || {}; d.bets = d.bets || []; d.log = d.log || []; return d; }
+
   async function load() {
+    let server;
     try {
       const snap = await getDoc(docRef);
-      if (snap.exists()) { data = snap.data(); loadState = 'ok'; }
-      else { data = { bets: [], log: [] }; loadState = 'empty'; }
+      if (snap.exists()) { server = snap.data(); loadState = 'ok'; }
+      else { server = null; loadState = 'empty'; }
     } catch (e) {
       console.error('load failed', e);
       loadState = 'failed';
       throw e;
     }
-    data.bets = data.bets || [];
-    data.log = data.log || [];
+    base = server ? normalize(clone(server)) : null;
+    data = normalize(server ? clone(server) : { bets: [], log: [] });
+    // Changes that never reached the server last time (tab closed mid-save, offline…)
+    const p = readPending();
+    if (p && p.local) {
+      data = normalize(merge3(p.base || undefined, normalize(p.local), data));
+      if (!same(data, base)) { render(); showToast('Recovered unsaved changes — syncing'); await save(); return; }
+      clearPending();
+    }
     render();
   }
+
+  // Pull the server copy and fold it into this tab (when you come back to the tab).
+  let pulling = false;
+  async function pull() {
+    if (pulling || saving || !docRef || (loadState !== 'ok' && loadState !== 'empty')) return;
+    if (editingLogId || editingBetId || closingBetId || document.querySelector('.sheet-back')) return;   // don't yank an open editor
+    pulling = true;
+    try {
+      const snap = await getDoc(docRef);
+      if (!snap.exists() || saving) return;
+      const server = normalize(snap.data());
+      if (same(server, base)) return;
+      data = normalize(merge3(base || undefined, data, server));
+      base = clone(server);
+      loadState = 'ok';
+      render();
+      if (!same(data, base)) save();
+    } catch (e) { console.warn('refresh failed', e); }
+    finally { pulling = false; }
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pull(); });
+  window.addEventListener('focus', () => pull());
 
   async function save() {
     if (loadState !== 'ok' && loadState !== 'empty') {
       alert('Not saved: your data never loaded on this device, so saving could overwrite it. Reload the app and try again.');
       return;
     }
-    try {
-      await setDoc(docRef, data);
-    } catch (e) {
-      console.error('save failed', e);
-      alert('Save failed: ' + e.message);
-    }
+    dirty = true;
+    stashPending();
+    if (saving) { saveAgain = true; return saving; }
+    saving = (async () => {
+      try {
+        do {
+          saveAgain = false;
+          const localSnap = clone(data);
+          const baseSnap = base;
+          const merged = await runTransaction(db, async (tx) => {
+            const snap = await tx.get(docRef);
+            const server = snap.exists() ? normalize(snap.data()) : undefined;
+            const m = normalize(server ? merge3(baseSnap || undefined, localSnap, server) : localSnap);
+            tx.set(docRef, clone(m));
+            return m;
+          });
+          base = clone(merged);
+          loadState = 'ok';
+          // Fold in anything from the server, keeping edits made while this save ran.
+          const next = normalize(merge3(localSnap, data, merged));
+          const changedRemote = !same(next, data);
+          data = next;
+          if (changedRemote) render();
+          if (!same(data, base)) saveAgain = true;
+        } while (saveAgain);
+        dirty = false;
+        clearPending();
+      } catch (e) {
+        console.error('save failed', e);
+        alert('Save failed (' + (e.code || e.message) + '). Your changes are kept on this device and will sync next time the app opens or saves.');
+      } finally {
+        saving = null;
+      }
+    })();
+    return saving;
   }
+
+  // Ask before closing while something isn't on the server yet, or a note is half-written.
+  window.addEventListener('beforeunload', (e) => {
+    const typing = document.getElementById('log-text') && document.getElementById('log-text').value.trim();
+    if (saving || dirty || typing) { e.preventDefault(); e.returnValue = ''; }
+  });
 
   // ---------- render ----------
   function render() {
@@ -2610,17 +2730,31 @@
   async function callClaude(model, system, user, maxTokens) {
     const key = await ensureKey();
     if (!key) throw new Error('No API key');
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json', 'x-api-key': key,
-        'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true',
-      },
-      body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] }),
-    });
+    let res;
+    try {
+      res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json', 'x-api-key': key,
+          'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true',
+        },
+        body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] }),
+      });
+    } catch (e) {
+      throw new Error('couldn\'t reach api.anthropic.com (' + e.message + '). Offline, or this network/browser blocks it — try another network or device.');
+    }
     const body = await res.json().catch(() => ({}));
     if (res.status === 401 || res.status === 403) { try { localStorage.removeItem(AI_KEY); } catch (e) {} }
-    if (!res.ok) throw new Error((body.error && body.error.message) || ('HTTP ' + res.status));
+    if (!res.ok) {
+      const err = body.error || {};
+      const hint = res.status === 401 ? ' — API key rejected; you\'ll be asked for a new one next time'
+        : res.status === 403 ? ' — key not allowed to use ' + model + '; you\'ll be asked for a key next time'
+        : res.status === 404 ? ' — model "' + model + '" not found'
+        : res.status === 429 ? ' — rate limited, wait a minute'
+        : res.status === 529 || res.status >= 500 ? ' — Anthropic is overloaded, try again shortly'
+        : /credit/i.test(err.message || '') ? ' — top up credits at console.anthropic.com' : '';
+      throw new Error('HTTP ' + res.status + (err.type ? ' ' + err.type : '') + ': ' + (err.message || res.statusText || 'request failed') + hint);
+    }
     const text = (body.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
     if (!text) throw new Error('Empty response');
     return text;
@@ -2682,6 +2816,7 @@
     const draft = async () => {
       regen.disabled = saveB.disabled = true;
       status.textContent = 'Claude is drafting… (about 20–60 s)';
+      status.style.color = '';
       try {
         const pr = buildPrompt(item);
         ta.value = await callClaude(SUM_MODEL, pr.system, pr.user, item.kind === 'header' ? 1500 : 6000);
@@ -2690,6 +2825,8 @@
       } catch (e) {
         console.error(e);
         status.textContent = 'Failed: ' + e.message;
+        status.style.color = 'var(--warning-text)';
+        status.style.whiteSpace = 'normal';
       } finally {
         regen.disabled = saveB.disabled = false;
         autosize(ta);
