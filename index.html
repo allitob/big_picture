@@ -312,6 +312,9 @@
   .story-row .meta { font-size: 12px; color: var(--text-muted); }
   .story-open { background: var(--surface); border-radius: 0 0 10px 10px; padding: 0 12px 10px; margin: -8px 0 8px; }
   /* The draft editor scrolls inside itself, so its size never depends on the sheet's scrollbar. */
+  .draft-checks { font-size: 13px; line-height: 1.45; background: var(--warning-bg); color: var(--warning-text); border-radius: 8px; padding: 8px 12px; margin-bottom: 8px; max-height: 30vh; overflow-y: auto; }
+  .draft-checks ul { margin: 4px 0 0; padding-left: 18px; }
+  .draft-checks.ok { background: var(--surface); color: var(--text-muted); }
   .draft-ta { font-size: 14px; line-height: 1.55; height: calc(80vh - 170px); min-height: 200px; overflow-y: auto; margin-bottom: 0; }
   .sheet-body { scrollbar-gutter: stable; }
   .lightbox { position: fixed; inset: 0; background: rgba(0,0,0,0.9); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; cursor: zoom-out; }
@@ -440,7 +443,7 @@
 
   // Bump APP_VERSION and APP_UPDATED when shipping a change. The date is
   // refreshed from GitHub's last commit to index.html when reachable.
-  const APP_VERSION = '3.11';
+  const APP_VERSION = '3.12';
   const APP_UPDATED = '2026-12-02';
 
   const app = initializeApp(firebaseConfig);
@@ -2804,13 +2807,17 @@
     const ta = el('textarea', 'draft-ta');
     const cur = storedFor(item);
     ta.value = cur ? cur.text : '';
+    const checks = el('div', 'draft-checks');
+    checks.style.display = 'none';
+    body.appendChild(checks);
     body.appendChild(ta);
     const foot = el('div', 'imp-foot');
     const regen = el('button', '', '✦ Redraft');
+    const checkB = el('button', '', 'Check');
     const cancel = el('button', '', 'Cancel');
     const saveB = el('button', '', 'Save');
     saveB.style.background = 'var(--accent)'; saveB.style.color = 'var(--bg)'; saveB.style.borderColor = 'var(--accent)';
-    foot.appendChild(regen); foot.appendChild(cancel); foot.appendChild(saveB);
+    foot.appendChild(regen); foot.appendChild(checkB); foot.appendChild(cancel); foot.appendChild(saveB);
     sheet.appendChild(head); sheet.appendChild(body); sheet.appendChild(foot);
     back.appendChild(sheet);
     document.body.appendChild(back);
@@ -2825,6 +2832,7 @@
         ta.value = await callClaude(SUM_MODEL, pr.system, pr.user, item.kind === 'header' ? 3000 : 16000);
         usedModel = SUM_MODEL;
         status.textContent = 'Draft — read and edit, then Save';
+        check();
       } catch (e) {
         console.error(e);
         if (e.partial) { ta.value = e.partial; usedModel = SUM_MODEL; }
@@ -2836,7 +2844,48 @@
         autosize(ta);
       }
     };
+    // Second opinion: a cheaper model compares the draft with its source material and
+    // LISTS problems above the draft. It never edits the text — you decide what to fix.
+    const check = async () => {
+      const text = ta.value.trim();
+      if (!text) return;
+      checkB.disabled = true;
+      checks.style.display = '';
+      checks.className = 'draft-checks ok';
+      checks.textContent = 'Checking the draft against your notes…';
+      try {
+        const pr = buildPrompt(item);
+        const out = await callClaude(AI_MODEL,
+          'You proofread a summary against the source material it was written from. List ONLY concrete problems, one per line starting with "- ", quoting the exact words from the draft:\n' +
+          '- names, part numbers, places or terms in the draft that do not appear (or are spelled differently) in the source\n' +
+          '- numbers, dates or arithmetic that are wrong or do not add up (e.g. parts that do not sum to a stated total)\n' +
+          '- claims not supported by the source, or that misstate it\n' +
+          '- sentences that are garbled or unclear\n' +
+          '- important facts in the source that the draft dropped (decisions, blockers, end states)\n' +
+          'Max 10 items, most important first. No praise, no rewrites, no style nitpicks. If nothing is wrong, reply exactly: OK',
+          'SOURCE MATERIAL:\n' + pr.user + '\n\nDRAFT TO CHECK:\n' + text, 2000);
+        checks.innerHTML = '';
+        const items = out.split('\n').map(l => l.trim()).filter(l => /^[-*]\s+/.test(l)).map(l => l.replace(/^[-*]\s+/, ''));
+        if (!items.length || /^OK\.?$/i.test(out.trim())) {
+          checks.className = 'draft-checks ok';
+          checks.textContent = '✓ Check found no problems.';
+        } else {
+          checks.className = 'draft-checks';
+          checks.appendChild(el('strong', '', 'Check found ' + plural(items.length, 'thing', 'things') + ' to look at:'));
+          const ul = el('ul');
+          items.forEach(t => ul.appendChild(el('li', '', t)));
+          checks.appendChild(ul);
+        }
+      } catch (e) {
+        console.error(e);
+        checks.className = 'draft-checks ok';
+        checks.textContent = 'Check failed: ' + e.message;
+      } finally {
+        checkB.disabled = false;
+      }
+    };
     regen.addEventListener('click', draft);
+    checkB.addEventListener('click', check);
     cancel.addEventListener('click', () => back.remove());
     saveB.addEventListener('click', async () => {
       const text = ta.value.trim();
